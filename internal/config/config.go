@@ -15,7 +15,10 @@ import (
 
 // Defaults (spec 04 §2/§4).
 const (
-	DefaultBaseURL          = "https://opencode.ai/zen/go/v1"
+	DefaultBaseURL = "https://opencode.ai/zen/go/v1"
+	// DefaultDecisionsURL is OpenCode's OpenAI Decisions endpoint; the zen
+	// base-url has no decisions route.
+	DefaultDecisionsURL     = "https://opencode.ai/inference/go/openai/v1/decisions"
 	DefaultModelPrefix      = "opencode-go"
 	DefaultRefreshInterval  = 15 * time.Minute
 	DefaultRequestTimeout   = 5 * time.Minute
@@ -41,6 +44,7 @@ type Protocols struct {
 	ChatCompletions bool
 	Messages        bool
 	Responses       bool
+	Decisions       bool
 }
 
 type RouteOverride struct {
@@ -51,6 +55,7 @@ type RouteOverride struct {
 type Config struct {
 	BaseURL          string
 	CatalogURL       string
+	DecisionsURL     string
 	ModelPrefix      ModelPrefix
 	APIKeys          []APIKey
 	Catalog          Catalog
@@ -67,6 +72,7 @@ type Config struct {
 type rawConfig struct {
 	BaseURL          *string                  `yaml:"base-url"`
 	CatalogURL       *string                  `yaml:"catalog-url"`
+	DecisionsURL     *string                  `yaml:"decisions-url"`
 	ModelPrefix      rawPrefix                `yaml:"model-prefix"`
 	APIKeys          []rawKey                 `yaml:"api-keys"`
 	Catalog          rawCatalog               `yaml:"catalog"`
@@ -96,10 +102,11 @@ type rawProtocols struct {
 	ChatCompletions *bool `yaml:"chat-completions"`
 	Messages        *bool `yaml:"messages"`
 	Responses       *bool `yaml:"responses"`
+	Decisions       *bool `yaml:"decisions"`
 }
 
 var (
-	validProtocols = map[string]bool{"chat-completions": true, "messages": true, "responses": true}
+	validProtocols = map[string]bool{"chat-completions": true, "messages": true, "responses": true, "decisions": true}
 )
 
 // Load decodes YAML, expands ${VAR} references in api-key values only,
@@ -130,7 +137,8 @@ func Load(yamlBytes []byte) (Config, error) {
 		return Config{}, fmt.Errorf("request-timeout: must be positive")
 	}
 	c := Config{
-		BaseURL: orDefault(raw.BaseURL, DefaultBaseURL),
+		BaseURL:      orDefault(raw.BaseURL, DefaultBaseURL),
+		DecisionsURL: strings.TrimRight(orDefault(raw.DecisionsURL, DefaultDecisionsURL), "/"),
 		ModelPrefix: ModelPrefix{
 			Enabled: orDefault(raw.ModelPrefix.Enabled, true),
 			Value:   orDefault(raw.ModelPrefix.Value, DefaultModelPrefix),
@@ -144,6 +152,7 @@ func Load(yamlBytes []byte) (Config, error) {
 			ChatCompletions: orDefault(raw.Protocols.ChatCompletions, true),
 			Messages:        orDefault(raw.Protocols.Messages, true),
 			Responses:       orDefault(raw.Protocols.Responses, true),
+			Decisions:       orDefault(raw.Protocols.Decisions, true),
 		},
 		RouteOverrides:   raw.RouteOverrides,
 		AllowHTTP:        raw.AllowHTTP,
@@ -173,6 +182,9 @@ func PublicID(c Config, upstreamID string) string {
 
 func (c Config) validate() error {
 	if err := validateURL("base-url", c.BaseURL, c.AllowHTTP); err != nil {
+		return err
+	}
+	if err := validateURL("decisions-url", c.DecisionsURL, c.AllowHTTP); err != nil {
 		return err
 	}
 	if err := validateURL("catalog-url", c.CatalogURL, c.AllowHTTP); err != nil {

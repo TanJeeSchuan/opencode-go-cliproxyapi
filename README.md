@@ -96,11 +96,12 @@ plugins:
         chat-completions: true   # enables models routed to /v1/chat/completions
         messages: true           # enables models routed to /v1/messages
         responses: true          # enables models routed to /v1/responses
+        decisions: true          # enables decision models routed to decisions-url
 
-      # Explicit route overrides per model (takes priority over built-in prefix routing)
+      # Explicit route overrides per model (takes priority over the api the catalog advertises)
       route-overrides:
         "custom-model":
-          protocol: "messages"           # "chat-completions" | "messages" | "responses"
+          protocol: "messages"           # "chat-completions" | "messages" | "responses" | "decisions"
           endpoint: "/v1/messages"       # must start with /
 
       # Execution settings
@@ -123,7 +124,9 @@ plugins:
 | `protocols.chat-completions` | `bool` | `true` | Protocol switch for Chat Completions endpoints. |
 | `protocols.messages` | `bool` | `true` | Protocol switch for Messages endpoints. |
 | `protocols.responses` | `bool` | `true` | Protocol switch for Responses endpoints. |
-| `route-overrides` | `map` | `{}` | Map of model ID to `{ protocol: "...", endpoint: "..." }` overriding built-in family routing. Valid protocols: `chat-completions`, `messages`, `responses`. |
+| `protocols.decisions` | `bool` | `true` | Protocol switch for Decisions endpoints. |
+| `decisions-url` | `string` | `https://opencode.ai/inference/go/openai/v1/decisions` | OpenAI Decisions endpoint URL for decision models. |
+| `route-overrides` | `map` | `{}` | Map of model ID to `{ protocol: "...", endpoint: "..." }` overriding the route taken from the catalog entry's `recommended_api`/`api` fields. Valid protocols: `chat-completions`, `messages`, `responses`, `decisions`. |
 | `request-timeout` | `duration` | `5m` | Upstream HTTP request timeout. Must be positive. |
 | `max-response-bytes` | `int64` | `67108864` (64 MiB) | Maximum non-streaming response body size in bytes. |
 | `allow-http` | `bool` | `false` | When `true`, permits `http://` scheme in `base-url` / `catalog-url` for local testing. |

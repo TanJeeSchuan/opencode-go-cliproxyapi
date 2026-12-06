@@ -7,6 +7,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
+	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -532,7 +536,6 @@ func RespOutputText(raw json.RawMessage, targetNoun string) (string, *errclass.E
 	return b.String(), nil
 }
 
-
 // ClaudeImageURL converts an Anthropic image block source into an image
 // URL for OpenAI-style targets, encoding base64 sources as data URLs
 // (FR-005 multimodal preservation). Strict validation shared by every
@@ -908,14 +911,183 @@ func extractErrorMessage(body []byte) string {
 // back to a redacted snippet, then classified per §7 via errclass.FromStatus.
 // One kernel keeps bounding and redaction from diverging across call sites.
 func UpstreamStatusError(status int, body []byte) *errclass.Error {
-	if len(body) > snippetBound {
-		body = body[:snippetBound]
+	return UpstreamHTTPStatusError(status, nil, body)
+}
+
+// UpstreamHTTPStatusError classifies an upstream >=400 response using both
+// HTTP headers and body:
+//   - 429 rate/usage limits are credential-scoped (OpenCode Go limits apply to
+//     the whole workspace key) and carry RetryAfterSeconds parsed from the
+//     Retry-After header (falling back to "resets in ..." text in the body) so
+//     CPA sleeps the credential until reset.
+//   - Non-transient credential errors (401, 402, and permanent subscription/
+//     account 403s) are marked credential-scoped and retryable so CPA fails over
+//     immediately to another key after the plugin disables the dead one.
+func UpstreamHTTPStatusError(status int, headers http.Header, body []byte) *errclass.Error {
+	return upstreamHTTPStatusErrorAt(status, headers, body, time.Now())
+}
+
+func upstreamHTTPStatusErrorAt(status int, headers http.Header, body []byte, now time.Time) *errclass.Error {
+	bounded := body
+	if len(bounded) > snippetBound {
+		bounded = bounded[:snippetBound]
 	}
-	msg := extractErrorMessage(body)
+	msg := extractErrorMessage(bounded)
 	if msg == "" {
-		msg = string(body)
+		msg = string(bounded)
 	}
-	return errclass.FromStatus(status, RedactedSnippet(msg))
+	e := errclass.FromStatus(status, RedactedSnippet(msg))
+	if status == http.StatusTooManyRequests {
+		e.CredentialScoped = true
+		if secs := ParseRetryAfterSeconds(headers, bounded, now); secs > 0 {
+			e.RetryAfterSeconds = secs
+		}
+	}
+	if IsNonTransientCredentialError(status, bounded) {
+		e.CredentialScoped = true
+		e.Retryable = true
+	}
+	return e
+}
+
+var (
+	resetsInClauseRe = regexp.MustCompile(`(?i)resets?\s+in\s+([0-9]+\s*[dhms](?:[\s,]+[0-9]+\s*[dhms])*)`)
+	durationPartRe   = regexp.MustCompile(`(?i)([0-9]+)\s*([dhms])`)
+)
+
+// ParseRetryAfterSeconds extracts a positive delay in seconds from the HTTP
+// Retry-After header (delay-seconds or HTTP-date), falling back to an OpenCode
+// "resets in 2d 5h" phrase in the error body when the header is absent.
+func ParseRetryAfterSeconds(headers http.Header, body []byte, now time.Time) int {
+	if headers != nil {
+		if raw := strings.TrimSpace(headers.Get("Retry-After")); raw != "" {
+			if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
+				if secs <= 0 {
+					return 0
+				}
+				return clampRetryAfterSeconds(secs)
+			}
+			if target, err := http.ParseTime(raw); err == nil {
+				diff := target.Sub(now)
+				if diff <= 0 {
+					return 0
+				}
+				secs := int64(math.Ceil(diff.Seconds()))
+				if secs < 1 {
+					secs = 1
+				}
+				return clampRetryAfterSeconds(secs)
+			}
+		}
+	}
+	if len(body) == 0 {
+		return 0
+	}
+	m := resetsInClauseRe.FindSubmatch(body)
+	if len(m) < 2 {
+		return 0
+	}
+	var total int64
+	for _, part := range durationPartRe.FindAllSubmatch(m[1], -1) {
+		n, err := strconv.ParseInt(string(part[1]), 10, 64)
+		if err != nil || n <= 0 {
+			continue
+		}
+		var mult int64
+		switch strings.ToLower(string(part[2])) {
+		case "d":
+			mult = 86400
+		case "h":
+			mult = 3600
+		case "m":
+			mult = 60
+		case "s":
+			mult = 1
+		}
+		if n > (math.MaxInt32-total)/mult {
+			return math.MaxInt32
+		}
+		total += n * mult
+	}
+	return clampRetryAfterSeconds(total)
+}
+
+func clampRetryAfterSeconds(secs int64) int {
+	if secs <= 0 {
+		return 0
+	}
+	if secs > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int(secs)
+}
+
+func looksLikeHTML(body []byte) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(string(body)))
+	return strings.HasPrefix(trimmed, "<!doctype html") || strings.HasPrefix(trimmed, "<html")
+}
+
+// IsNonTransientCredentialError reports whether an upstream error proves the
+// API key cannot succeed until human intervention (revoked/invalid key,
+// inactive subscription, suspended/disabled account, payment required), so the
+// plugin should auto-disable the credential. Transient errors (429 rate limits,
+// 5xx, Cloudflare/WAF HTML 403s, and generic/unknown 403s) always return false.
+func IsNonTransientCredentialError(status int, body []byte) bool {
+	if looksLikeHTML(body) {
+		return false
+	}
+	switch status {
+	case http.StatusUnauthorized, http.StatusPaymentRequired:
+		return true
+	case http.StatusForbidden:
+		var probe struct {
+			Error    any            `json:"error"`
+			Message  string         `json:"message"`
+			Detail   string         `json:"detail"`
+			Metadata map[string]any `json:"metadata"`
+		}
+		if err := json.Unmarshal(body, &probe); err != nil {
+			// Require structured JSON on 403 so WAF/proxy/edge blocks never kill keys.
+			return false
+		}
+		if probe.Metadata != nil {
+			if reason, ok := probe.Metadata["reason"].(string); ok {
+				switch strings.ToLower(strings.TrimSpace(reason)) {
+				case "none", "canceled", "cancelled", "expired", "revoked", "disabled", "suspended", "banned", "inactive":
+					return true
+				}
+			}
+		}
+		msg := strings.ToLower(extractErrorMessage(body))
+		if msg == "" {
+			return false
+		}
+		if strings.Contains(msg, "subscription") {
+			for _, kw := range []string{"required", "inactive", "expired", "canceled", "cancelled", "no active"} {
+				if strings.Contains(msg, kw) {
+					return true
+				}
+			}
+		}
+		for _, phrase := range []string{
+			"invalid api key",
+			"invalid credential",
+			"key revoked",
+			"key disabled",
+			"account suspended",
+			"account banned",
+			"account disabled",
+			"workspace suspended",
+			"workspace disabled",
+		} {
+			if strings.Contains(msg, phrase) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 // ResponsesUsage is the token-usage block of synthesized Responses
@@ -1171,7 +1343,7 @@ type RespItem struct {
 	Summary   []struct {
 		Text string `json:"text"`
 	} `json:"summary,omitempty"`
-	Tools     []RespTool      `json:"tools,omitempty"`
+	Tools []RespTool `json:"tools,omitempty"`
 }
 
 // CCFunction is one Chat Completions tool function definition (decode and

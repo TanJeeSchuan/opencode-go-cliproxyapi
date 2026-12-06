@@ -31,6 +31,12 @@ type Error struct {
 	Message    string
 	StatusCode int
 	Retryable  bool
+	// RetryAfterSeconds is the upstream Retry-After hint; CPA cools the
+	// credential (or model) until it passes.
+	RetryAfterSeconds int
+	// CredentialScoped marks a limit that applies to the whole key, not
+	// just the requested model.
+	CredentialScoped bool
 }
 
 func (e *Error) Error() string {
@@ -115,10 +121,12 @@ func ToEnvelopeError(e *Error) pluginabi.Error {
 		}
 	}
 	return pluginabi.Error{
-		Code:       string(e.Class),
-		Message:    Redact(e.Message),
-		Retryable:  e.Retryable,
-		HTTPStatus: status,
+		Code:              string(e.Class),
+		Message:           Redact(e.Message),
+		Retryable:         e.Retryable,
+		HTTPStatus:        status,
+		RetryAfterSeconds: e.RetryAfterSeconds,
+		CredentialScoped:  e.CredentialScoped,
 	}
 }
 

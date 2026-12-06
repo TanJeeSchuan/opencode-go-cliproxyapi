@@ -11,7 +11,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -93,6 +95,9 @@ func (m *Manager) handleExecute(request []byte) ([]byte, error) {
 	if res == nil {
 		return failEnv, nil
 	}
+	if res.rec.Protocol == catalog.RouteDecisions || req.SourceFormat == "openai-decisions" {
+		return m.executeDecisions(req, res)
+	}
 	sessionID, eErr := resolveOpenCodeSessionID(req)
 	if eErr != nil {
 		return classEnvelope(eErr), nil
@@ -103,7 +108,7 @@ func (m *Manager) handleExecute(request []byte) ([]byte, error) {
 		return classEnvelope(eErr), nil
 	}
 
-	url := catalog.JoinUpstreamURL(res.cfg.BaseURL, res.rec.EndpointPath)
+	url := upstreamURL(res.cfg, res.rec)
 	debugTrace("executor resolved public_model=%s upstream_model=%s route=%s url=%s key_count=%d", req.Model, res.rec.UpstreamID, res.rec.Protocol, url, len(res.cfg.APIKeys))
 	debugTrace("executor sending non-stream url=%s body_len=%d", url, len(upstreamBody))
 	ctx, cancel := context.WithTimeout(context.Background(), res.cfg.RequestTimeout)
@@ -120,7 +125,7 @@ func (m *Manager) handleExecute(request []byte) ([]byte, error) {
 	}
 	debugTrace("executor received non-stream status=%d body_len=%d", resp.StatusCode, len(resp.Body))
 	if resp.StatusCode >= 400 {
-		return classEnvelope(shared.UpstreamStatusError(resp.StatusCode, resp.Body)), nil
+		return m.handleUpstreamError(req, resp.StatusCode, resp.Headers, resp.Body), nil
 	}
 	// Parse/envelope guard only; true OOM prevention belongs to the host transport's byte cap.
 	if int64(len(resp.Body)) > res.cfg.MaxResponseBytes {
@@ -131,6 +136,207 @@ func (m *Manager) handleExecute(request []byte) ([]byte, error) {
 		return classEnvelope(eErr), nil
 	}
 	return okEnvelope(pluginapi.ExecutorResponse{Payload: converted, Headers: resp.Headers}), nil
+}
+
+// executeDecisions forwards OpenAI Decisions requests unchanged (apart from
+// rewriting "model" to the upstream ID) to DecisionsURL. Format mismatches
+// return HTTP 400 (request-scoped) so healthy credentials are never cooled.
+func (m *Manager) executeDecisions(req executorRequest, res *resolvedExecution) ([]byte, error) {
+	if res.rec.Protocol != catalog.RouteDecisions {
+		return classEnvelope(&errclass.Error{
+			Class:      errclass.ClassUnsupported,
+			Message:    "model does not support /v1/decisions",
+			StatusCode: http.StatusBadRequest,
+		}), nil
+	}
+	if req.SourceFormat != "openai-decisions" {
+		return classEnvelope(&errclass.Error{
+			Class:      errclass.ClassUnsupported,
+			Message:    "decision model requires /v1/decisions (openai-decisions)",
+			StatusCode: http.StatusBadRequest,
+		}), nil
+	}
+	sourceBody := req.Payload
+	if len(sourceBody) == 0 {
+		sourceBody = req.OriginalRequest
+	}
+	upstreamBody, eErr := buildDecisionsRequest(res.rec.UpstreamID, sourceBody)
+	if eErr != nil {
+		return classEnvelope(eErr), nil
+	}
+	url := upstreamURL(res.cfg, res.rec)
+	debugTrace("executor sending decisions url=%s body_len=%d", url, len(upstreamBody))
+	ctx, cancel := context.WithTimeout(context.Background(), res.cfg.RequestTimeout)
+	defer cancel()
+	resp, err := m.bridge.Do(ctx, pluginapi.HTTPRequest{
+		Method:  http.MethodPost,
+		URL:     url,
+		Headers: upstreamAuthHeaders(res.rec.Protocol, res.key, ""),
+		Body:    upstreamBody,
+	})
+	if err != nil {
+		debugTrace("executor decisions network error: %v", err)
+		return classEnvelope(errclass.FromNetwork(err)), nil
+	}
+	debugTrace("executor received decisions status=%d body_len=%d", resp.StatusCode, len(resp.Body))
+	if resp.StatusCode >= 400 {
+		return m.handleUpstreamError(req, resp.StatusCode, resp.Headers, resp.Body), nil
+	}
+	if int64(len(resp.Body)) > res.cfg.MaxResponseBytes {
+		return classEnvelope(errclass.Translation("response exceeds max-response-bytes")), nil
+	}
+	return okEnvelope(pluginapi.ExecutorResponse{Payload: resp.Body, Headers: resp.Headers}), nil
+}
+
+func buildDecisionsRequest(upstreamModel string, sourceBody []byte) ([]byte, *errclass.Error) {
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(sourceBody, &body); err != nil || body == nil {
+		return nil, &errclass.Error{
+			Class:      errclass.ClassUnsupported,
+			Message:    "malformed decisions request JSON",
+			StatusCode: http.StatusBadRequest,
+		}
+	}
+	modelBytes, err := json.Marshal(upstreamModel)
+	if err != nil {
+		return nil, errclass.Translation("marshal upstream model")
+	}
+	body["model"] = modelBytes
+	out, err := json.Marshal(body)
+	if err != nil {
+		return nil, errclass.Translation("marshal decisions request")
+	}
+	return out, nil
+}
+
+func upstreamURL(cfg config.Config, rec catalog.ModelRecord) string {
+	if rec.Protocol == catalog.RouteDecisions && rec.EndpointPath == "" {
+		return cfg.DecisionsURL
+	}
+	return catalog.JoinUpstreamURL(cfg.BaseURL, rec.EndpointPath)
+}
+
+const credentialDisableTimeout = 5 * time.Second
+
+// handleUpstreamError classifies an upstream >=400 response (propagating
+// Retry-After and credential scope for 429 rate limits) and auto-disables the
+// selected auth record when the error proves the key cannot recover on its own.
+func (m *Manager) handleUpstreamError(req executorRequest, status int, headers http.Header, body []byte) []byte {
+	eErr := shared.UpstreamHTTPStatusError(status, headers, body)
+	if shared.IsNonTransientCredentialError(status, body) {
+		m.disableCredential(req, status, eErr.Message)
+	}
+	return classEnvelope(eErr)
+}
+
+func (m *Manager) disableCredential(req executorRequest, status int, reason string) {
+	if m.bridge == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), credentialDisableTimeout)
+	defer cancel()
+
+	name := m.resolveAuthFileName(ctx, req)
+	if name == "" {
+		_ = m.bridge.Log("warn", "cannot auto-disable opencode-go credential: auth filename unknown", map[string]any{
+			"auth_id": req.AuthID,
+			"status":  status,
+		})
+		return
+	}
+	updated, err := buildDisabledAuthJSON(req, status, reason)
+	if err != nil {
+		_ = m.bridge.Log("warn", "cannot build disabled opencode-go auth record", map[string]any{
+			"auth_id": req.AuthID,
+			"file":    name,
+			"status":  status,
+		})
+		return
+	}
+	if err := m.bridge.AuthSave(ctx, pluginapi.HostAuthSaveRequest{
+		Name: name,
+		JSON: updated,
+	}); err != nil {
+		_ = m.bridge.Log("warn", "failed to auto-disable opencode-go credential", map[string]any{
+			"auth_id": req.AuthID,
+			"file":    name,
+			"status":  status,
+			"error":   errclass.Redact(err.Error()),
+		})
+		return
+	}
+	_ = m.bridge.Log("warn", "auto-disabled opencode-go credential after non-transient upstream error", map[string]any{
+		"auth_id": req.AuthID,
+		"file":    name,
+		"status":  status,
+		"reason":  errclass.Redact(reason),
+	})
+}
+
+func (m *Manager) resolveAuthFileName(ctx context.Context, req executorRequest) string {
+	for _, attr := range []string{"path", "source"} {
+		if raw := strings.TrimSpace(req.AuthAttributes[attr]); raw != "" {
+			base := filepath.Base(raw)
+			if strings.HasSuffix(strings.ToLower(base), ".json") {
+				return base
+			}
+		}
+	}
+	if m.bridge == nil {
+		return ""
+	}
+	entries, err := m.bridge.AuthList(ctx)
+	if err != nil {
+		return ""
+	}
+	wantID := strings.TrimSpace(req.AuthID)
+	keyID := ""
+	if key := strings.TrimSpace(req.AuthAttributes["api_key"]); key != "" {
+		digest := sha256.Sum256([]byte(key))
+		keyID = "opencode-go-key-" + hex.EncodeToString(digest[:])
+	}
+	for _, entry := range entries {
+		entryID := strings.TrimSpace(entry.ID)
+		if (wantID != "" && entryID == wantID) || (keyID != "" && entryID == keyID) {
+			if name := strings.TrimSpace(entry.Name); strings.HasSuffix(strings.ToLower(name), ".json") {
+				return filepath.Base(name)
+			}
+			if p := strings.TrimSpace(entry.Path); p != "" {
+				base := filepath.Base(p)
+				if strings.HasSuffix(strings.ToLower(base), ".json") {
+					return base
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func buildDisabledAuthJSON(req executorRequest, status int, reason string) ([]byte, error) {
+	doc := make(map[string]any)
+	if len(req.StorageJSON) > 0 {
+		_ = json.Unmarshal(req.StorageJSON, &doc)
+	}
+	if len(doc) == 0 && len(req.AuthMetadata) > 0 {
+		for k, v := range req.AuthMetadata {
+			doc[k] = v
+		}
+	}
+	if _, ok := doc["type"]; !ok {
+		doc["type"] = ProviderID
+	}
+	if _, ok := doc["id"]; !ok && strings.TrimSpace(req.AuthID) != "" {
+		doc["id"] = strings.TrimSpace(req.AuthID)
+	}
+	if _, ok := doc["api_key"]; !ok {
+		if key := strings.TrimSpace(req.AuthAttributes["api_key"]); key != "" {
+			doc["api_key"] = key
+		}
+	}
+	doc["disabled"] = true
+	doc["disabled_reason"] = errclass.Redact(fmt.Sprintf("HTTP %d: %s", status, reason))
+	doc["disabled_at"] = time.Now().UTC().Format(time.RFC3339)
+	return json.Marshal(doc)
 }
 
 func buildUpstreamRequest(route catalog.Route, upstreamModel, sourceFormat string, sourceBody []byte, ts *pluginapi.ThinkingSupport, tools ...*shared.ResponseTools) ([]byte, *errclass.Error) {
@@ -150,10 +356,12 @@ func upstreamAuthHeaders(route catalog.Route, key, sessionID string) http.Header
 	if route == catalog.RouteMessages {
 		h = messages.AuthHeaders(key)
 	} else {
-		// Chat Completions and Responses endpoints are OpenAI-style bearer.
+		// Chat Completions, Responses, and Decisions endpoints are OpenAI-style bearer.
 		h = chatcompletions.AuthHeaders(key)
 	}
-	h.Set("x-opencode-session", sessionID)
+	if sessionID != "" {
+		h.Set("x-opencode-session", sessionID)
+	}
 	return h
 }
 
@@ -360,6 +568,13 @@ func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
 	if res == nil {
 		return failEnv, nil
 	}
+	if res.rec.Protocol == catalog.RouteDecisions || req.SourceFormat == "openai-decisions" {
+		return classEnvelope(&errclass.Error{
+			Class:      errclass.ClassUnsupported,
+			Message:    "decisions models do not support streaming",
+			StatusCode: http.StatusBadRequest,
+		}), nil
+	}
 	sessionID, eErr := resolveOpenCodeSessionID(req)
 	if eErr != nil {
 		return classEnvelope(eErr), nil
@@ -370,11 +585,11 @@ func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
 		return classEnvelope(eErr), nil
 	}
 
-	url := catalog.JoinUpstreamURL(res.cfg.BaseURL, res.rec.EndpointPath)
+	url := upstreamURL(res.cfg, res.rec)
 	debugTrace("executor sending stream url=%s body_len=%d", url, len(upstreamBody))
 	ctx, cancel := context.WithTimeout(context.Background(), res.cfg.RequestTimeout)
 	defer cancel()
-	st, _, id, err := m.bridge.DoStream(ctx, pluginapi.HTTPRequest{
+	st, headers, id, err := m.bridge.DoStream(ctx, pluginapi.HTTPRequest{
 		Method:  http.MethodPost,
 		URL:     url,
 		Headers: upstreamAuthHeaders(res.rec.Protocol, res.key, sessionID),
@@ -394,7 +609,7 @@ func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
 			watchdog.Stop()
 			_ = m.bridge.StreamClose(id)
 		}
-		return classEnvelope(shared.UpstreamStatusError(st, body)), nil
+		return m.handleUpstreamError(req, st, headers, body), nil
 	}
 
 	downID := req.StreamID

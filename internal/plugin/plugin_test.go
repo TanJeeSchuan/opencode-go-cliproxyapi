@@ -26,7 +26,7 @@ import (
 
 const (
 	testKey         = "sk-test-secret-1"
-	testCatalogJSON = `{"data":[{"id":"glm-5.3"}]}`
+	testCatalogJSON = `{"data":[{"id":"glm-5.3","api":{"chat-completions":{}}}]}`
 	testValidYAML   = "api-keys:\n  - value: " + testKey + "\n"
 	dummyKey        = "sk-test"
 	dummyKeyYAML    = "api-keys:\n  - value: " + dummyKey + "\n"
@@ -430,7 +430,7 @@ func TestRegisterSuccessPublishesModels(t *testing.T) {
 		t.Fatalf("schema_version = %d, want %d", reg.SchemaVersion, pluginabi.SchemaVersion)
 	}
 	if reg.Metadata.Name != "opencode-go-cliproxyapi" || reg.Metadata.Version != pluginVersion ||
-		len(reg.Metadata.ConfigFields) != 10 {
+		len(reg.Metadata.ConfigFields) != 11 {
 		t.Fatalf("metadata wrong: %+v", reg.Metadata)
 	}
 	if !reg.Capabilities.ModelProvider || !reg.Capabilities.AuthProvider {
@@ -494,6 +494,7 @@ func TestRegistrationConfigFields(t *testing.T) {
 		{"api-keys", pluginapi.ConfigFieldTypeArray},
 		{"base-url", pluginapi.ConfigFieldTypeString},
 		{"catalog-url", pluginapi.ConfigFieldTypeString},
+		{"decisions-url", pluginapi.ConfigFieldTypeString},
 		{"model-prefix", pluginapi.ConfigFieldTypeObject},
 		{"catalog", pluginapi.ConfigFieldTypeObject},
 		{"protocols", pluginapi.ConfigFieldTypeObject},
@@ -1032,8 +1033,8 @@ func TestReconfigureFailedRefreshServesViaTicks(t *testing.T) {
 	m := NewManager(NewHostBridge(f.call))
 	t.Cleanup(func() { _, _ = m.HandleCall("plugin.shutdown", nil) })
 
-	catalogV1 := `{"data":[{"id":"glm-5.3"}]}`
-	catalogV2 := `{"data":[{"id":"minimax-m3"}]}`
+	catalogV1 := `{"data":[{"id":"glm-5.3","api":{"chat-completions":{}}}]}`
+	catalogV2 := `{"data":[{"id":"minimax-m3","api":{"messages":{}}}]}`
 	var fetches atomic.Int64
 	f.responder = func(method string, payload []byte) ([]byte, error) {
 		if method != pluginabi.MethodHostHTTPDo {
@@ -1135,8 +1136,8 @@ func TestShutdownAbortsInFlightTickRefresh(t *testing.T) {
 func TestReconfigureFailedRefreshSeedsCarryoverThenFetchesNewURL(t *testing.T) {
 	oldURL := "https://opencode.ai/zen/go/v1/models"
 	newURL := "https://mirror.test/api/models"
-	catalogV1 := `{"data":[{"id":"glm-5.3"}]}`
-	catalogV2 := `{"data":[{"id":"minimax-m3"}]}`
+	catalogV1 := `{"data":[{"id":"glm-5.3","api":{"chat-completions":{}}}]}`
+	catalogV2 := `{"data":[{"id":"minimax-m3","api":{"messages":{}}}]}`
 	var allowOldURL atomic.Bool
 	allowOldURL.Store(true)
 	var failNewSync atomic.Bool
@@ -1199,8 +1200,8 @@ func TestReconfigureFailedRefreshSeedsCarryoverThenFetchesNewURL(t *testing.T) {
 // stale-while-unavailable — fail-closed serves nothing immediately (matching
 // Manager.fail's ticker behavior), stale-enabled keeps carrying over.
 func TestReconfigureFailedRefreshHonorsStalePolicy(t *testing.T) {
-	catalogV1 := `{"data":[{"id":"glm-5.3"}]}`
-	catalogV2 := `{"data":[{"id":"minimax-m3"}]}`
+	catalogV1 := `{"data":[{"id":"glm-5.3","api":{"chat-completions":{}}}]}`
+	catalogV2 := `{"data":[{"id":"minimax-m3","api":{"messages":{}}}]}`
 	for _, tc := range []struct {
 		name          string
 		policyYAML    string

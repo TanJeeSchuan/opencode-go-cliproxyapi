@@ -2,9 +2,10 @@
 // normalizes metadata, assigns routes, and serves the last good snapshot
 // (FR-002, FR-003, FR-004, FR-010).
 //
-// Route resolution priority follows arch spec §5: user route override >
-// built-in compatibility table > unsupported (excluded from the routable set,
-// kept in diagnostics).
+// Route resolution: user route override > the entry's own recommended_api >
+// its other advertised api keys > chat-completions for chat models (OpenCode
+// translates every text model across its APIs) > unsupported (excluded from
+// the routable set, kept in diagnostics).
 //
 // No scheduling lives here; M3 wires the refresh cadence.
 package catalog
@@ -13,9 +14,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
@@ -37,6 +40,9 @@ const (
 	RouteChatCompletions Route = "chat-completions"
 	RouteMessages        Route = "messages"
 	RouteResponses       Route = "responses"
+	// RouteDecisions serves OpenAI Decisions requests; its URL is
+	// config.DecisionsURL, not a path under base-url.
+	RouteDecisions Route = "decisions"
 )
 
 // EndpointPath returns the upstream endpoint path for the route (FR-004).
@@ -53,11 +59,18 @@ func (r Route) EndpointPath() string {
 	return routeEndpoints[r]
 }
 
-func routeFromString(s string) (Route, bool) {
-	if _, ok := routeEndpoints[Route(s)]; ok {
-		return Route(s), true
-	}
-	return "", false
+// routeOrder ranks served routes when an entry advertises several and its
+// recommended_api is unusable.
+var routeOrder = []Route{RouteChatCompletions, RouteMessages, RouteResponses, RouteDecisions}
+
+// apiRoutes maps catalog api keys to served routes. Decision models list
+// their native System One API, but OpenCode also serves every one of them in
+// OpenAI's Decisions format, which is what CPA's /v1/decisions speaks.
+var apiRoutes = map[string]Route{
+	"chat-completions": RouteChatCompletions,
+	"messages":         RouteMessages,
+	"responses":        RouteResponses,
+	"systemone":        RouteDecisions,
 }
 
 // ModelRecord is one routable normalized catalog entry (arch §7, FR-003).
@@ -88,13 +101,12 @@ type HostClient interface {
 }
 
 // rawModel tolerantly decodes one catalog entry; unknown fields —
-// including protocol/endpoint fields the catalog does not provide and
-// reasoning/tool_calling flags the plugin does not act on — are ignored via
-// json tags. Modality metadata accepts both flat spellings and the current
+// including reasoning/tool_calling flags the plugin does not act on — are
+// ignored via json tags. Modality metadata accepts both flat spellings and the current
 // native nested limit/modalities objects (see nativeMetadata).
 type rawModel struct {
 	ID               string       `json:"id"`
-	DisplayName      string       `json:"display_name"`
+	DisplayName      string       `json:"name"`
 	ContextLength    int64        `json:"context_length"`
 	MaxOutputTokens  int64        `json:"max_output_tokens"`
 	InputModes       []string     `json:"input_modes"`
@@ -106,6 +118,12 @@ type rawModel struct {
 	// one malformed object is diagnosed instead of failing the catalog.
 	Limit      json.RawMessage `json:"limit"`
 	Modalities json.RawMessage `json:"modalities"`
+	// API keys are the upstream protocols the model is served through;
+	// RecommendedAPI names the preferred one.
+	API            map[string]json.RawMessage `json:"api"`
+	RecommendedAPI string                     `json:"recommended_api"`
+	// Type is the model kind: chat, decision, or embedding.
+	Type string `json:"type"`
 }
 
 // rawThinking tolerantly decodes the optional per-model thinking object;
@@ -118,25 +136,6 @@ type rawThinking struct {
 	ZeroAllowed    *bool    `json:"zero_allowed"`
 	DynamicAllowed *bool    `json:"dynamic_allowed"`
 	Levels         []string `json:"levels"`
-}
-
-// prefixRoutes covers unknown variants of known families;
-// longest prefix wins (list is ordered longest-first).
-var prefixRoutes = []struct {
-	prefix string
-	route  Route
-}{
-	{"muse-spark", RouteResponses},
-	{"deepseek", RouteChatCompletions},
-	{"minimax", RouteMessages},
-	{"longcat", RouteChatCompletions},
-	{"grok", RouteResponses},
-	{"gpt", RouteResponses},
-	{"kimi", RouteChatCompletions},
-	{"qwen", RouteMessages},
-	{"glm", RouteChatCompletions},
-	{"mimo", RouteChatCompletions},
-	{"hy", RouteChatCompletions},
 }
 
 // Manager owns the catalog snapshot. All accessors are safe for
@@ -269,22 +268,15 @@ func (m *Manager) swap(entries []rawModel, extraWarns ...string) {
 			continue
 		}
 		seen[e.ID] = true
-		route, endpoint, ok, warn := m.resolve(e)
+		// Protocol flags apply at snapshot build; a stale snapshot kept per
+		// FR-002 reflects the flags it was built with until the next
+		// successful refresh.
+		route, endpoint, warn, reason := m.resolve(e)
 		if warn != "" {
 			warns = append(warns, warn)
 		}
-		if !ok {
-			unsup = append(unsup, UnsupportedModel{UpstreamID: e.ID, Reason: "no route determined"})
-			continue
-		}
-		if !m.protocolEnabled(route) {
-			// Flags apply at snapshot build; a stale snapshot kept per
-			// FR-002 reflects the flags it was built with until the next
-			// successful refresh.
-			unsup = append(unsup, UnsupportedModel{
-				UpstreamID: e.ID,
-				Reason:     fmt.Sprintf("protocol %s disabled by config", route),
-			})
+		if reason != "" {
+			unsup = append(unsup, UnsupportedModel{UpstreamID: e.ID, Reason: reason})
 			continue
 		}
 		if endpoint != "" && endpointEscapesBase(m.cfg.BaseURL, endpoint) {
@@ -360,27 +352,49 @@ func (m *Manager) protocolEnabled(r Route) bool {
 		return m.cfg.Protocols.Messages
 	case RouteResponses:
 		return m.cfg.Protocols.Responses
+	case RouteDecisions:
+		return m.cfg.Protocols.Decisions
 	}
 	return true
 }
 
-// resolve applies route priority strictly: user override, compatibility
-// table (family prefix), none (arch §5).
-func (m *Manager) resolve(e rawModel) (Route, string, bool, string) {
+// resolve picks the route for e: a user override, else the first enabled
+// route among recommended_api and the entry's other api keys. A non-empty
+// unsupported reason excludes the model; warn is a diagnostic either way.
+func (m *Manager) resolve(e rawModel) (route Route, endpoint, warn, unsupported string) {
 	if o, ok := m.cfg.RouteOverrides[e.ID]; ok {
 		// Spec 04 §5: an override MUST be visible in diagnostics. Load
-		// validation (spec 04 §6) guarantees a known protocol, so the
-		// map lookup above is the only decision point here.
-		return Route(o.Protocol), o.Endpoint, true, fmt.Sprintf(
-			"model %q routed via user override (%s %s)", e.ID, o.Protocol, o.Endpoint)
+		// validation (spec 04 §6) guarantees a known protocol.
+		warn = fmt.Sprintf("model %q routed via user override (%s %s)", e.ID, o.Protocol, o.Endpoint)
+		if r := Route(o.Protocol); !m.protocolEnabled(r) {
+			return "", "", warn, fmt.Sprintf("protocol %s disabled by config", r)
+		}
+		return Route(o.Protocol), o.Endpoint, warn, ""
 	}
-	id := strings.ToLower(e.ID)
-	for _, p := range prefixRoutes {
-		if strings.HasPrefix(id, p.prefix) {
-			return p.route, "", true, ""
+	var offered []Route
+	recommended, ok := apiRoutes[e.RecommendedAPI]
+	if ok {
+		offered = append(offered, recommended)
+	}
+	for _, r := range routeOrder {
+		for key := range e.API {
+			if apiRoutes[key] == r && r != recommended {
+				offered = append(offered, r)
+			}
 		}
 	}
-	return "", "", false, ""
+	if len(offered) == 0 && e.Type == "chat" {
+		offered = append(offered, RouteChatCompletions)
+	}
+	for _, r := range offered {
+		if m.protocolEnabled(r) {
+			return r, "", "", ""
+		}
+	}
+	if len(offered) > 0 {
+		return "", "", "", fmt.Sprintf("protocol %s disabled by config", offered[0])
+	}
+	return "", "", "", fmt.Sprintf("no supported api in %q", slices.Sorted(maps.Keys(e.API)))
 }
 
 // JoinUpstreamURL joins the configured base-url onto an endpoint path and

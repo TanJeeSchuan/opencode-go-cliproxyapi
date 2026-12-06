@@ -27,7 +27,7 @@ const ProviderID = "opencode-go"
 // pluginName / pluginVersion are reported in registration metadata.
 const (
 	pluginName    = "opencode-go-cliproxyapi"
-	pluginVersion = "0.2.3"
+	pluginVersion = "0.2.6"
 )
 
 // githubRepoURL satisfies the host's validPlugin gate (host.go
@@ -205,6 +205,11 @@ func pluginConfigFields() []pluginapi.ConfigField {
 			Description: "Optional catalog discovery URL (default: {base-url}/models).",
 		},
 		{
+			Name:        "decisions-url",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Description: "Optional OpenAI Decisions endpoint URL (default: https://opencode.ai/inference/go/openai/v1/decisions).",
+		},
+		{
 			Name:        "model-prefix",
 			Type:        pluginapi.ConfigFieldTypeObject,
 			Description: "Client-facing model ID prefix configuration (`enabled: bool`, `value: string`).",
@@ -217,7 +222,7 @@ func pluginConfigFields() []pluginapi.ConfigField {
 		{
 			Name:        "protocols",
 			Type:        pluginapi.ConfigFieldTypeObject,
-			Description: "Protocol enable/disable switches (`chat-completions: bool`, `messages: bool`, `responses: bool`).",
+			Description: "Protocol enable/disable switches (`chat-completions: bool`, `messages: bool`, `responses: bool`, `decisions: bool`).",
 		},
 		{
 			Name:        "route-overrides",
@@ -243,7 +248,7 @@ func pluginConfigFields() []pluginapi.ConfigField {
 }
 
 func registrationEnvelope() []byte {
-	formats := []string{"openai", "claude", "openai-response"}
+	formats := []string{"openai", "claude", "openai-response", "openai-decisions"}
 	return okEnvelope(registrationResult{
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
@@ -426,6 +431,7 @@ func (m *Manager) handleModels() ([]byte, error) {
 				SupportedInputModalities:  rec.InputModes,
 				SupportedOutputModalities: rec.OutputModes,
 				Thinking:                  rec.Thinking,
+				SupportsDecisions:         rec.Protocol == catalog.RouteDecisions,
 			})
 		}
 	}
