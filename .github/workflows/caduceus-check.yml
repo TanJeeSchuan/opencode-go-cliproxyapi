@@ -13,7 +13,7 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test ./... && go vet ./...
-      - run: docker run --rm -v "$PWD:/work" -w /work golang:1.26-bookworm go build -trimpath -buildmode=c-shared -o opencode-go-cliproxyapi-v0.2.7.so .
+      - run: docker run --rm -v "$PWD:/work" -w /work golang:1.26-bookworm go build -buildvcs=false -trimpath -buildmode=c-shared -o opencode-go-cliproxyapi-v0.2.7.so .
       - uses: actions/upload-artifact@v6
         with:
           name: opencode-go-linux-amd64
@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: TanJeeSchuan/CLIProxyAPI
-          ref: 76c8f5af7afe8d1bc44e25a8201c1b79b64406c2
+          ref: 36ff94ea96dca097fce233bb54c32faf1f6e3e80
           fetch-depth: 0
           persist-credentials: false
       - run: git fetch --no-tags https://github.com/router-for-me/CLIProxyAPI.git '+refs/tags/v*:refs/tags/v*'
