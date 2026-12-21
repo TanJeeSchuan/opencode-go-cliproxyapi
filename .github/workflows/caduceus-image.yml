@@ -1,0 +1,41 @@
+name: Caduceus verified gateway image
+on:
+  push:
+    branches: [personal-check/caduceus-image]
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: TanJeeSchuan/CLIProxyAPI
+          ref: 4eb3dd9ec784c67d97de9502f0ebf76dfff1f39b
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Refresh release catalogs
+        run: bash .github/scripts/refresh-model-catalogs.sh
+      - name: Build and export the verified gateway for linux/amd64
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          test "$sha" = 4eb3dd9ec784c67d97de9502f0ebf76dfff1f39b
+          image="cpa-local:sha-$sha"
+          docker build --platform linux/amd64 --build-arg VERSION="$(git describe --tags --match 'v[0-9]*')" --build-arg COMMIT="$sha" --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" --label org.opencontainers.image.revision="$sha" -t "$image" .
+          docker image inspect "$image" --format '{{.Id}}' > image.id
+          docker save "$image" | gzip -1 > gateway.tar.gz
+          sha256sum gateway.tar.gz > SHA256SUMS
+          cat image.id SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: gateway-linux-amd64-4eb3dd9ec
+          compression-level: 0
+          retention-days: 7
+          path: |
+            gateway.tar.gz
+            image.id
+            SHA256SUMS
