@@ -8,13 +8,27 @@ jobs:
   verify:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
       - run: go test ./... && go vet ./...
-      - run: go build -trimpath -buildmode=c-shared -o opencode-go-cliproxyapi-v0.2.7.so .
-      - uses: actions/upload-artifact@v4
+      - run: docker run --rm -v "$PWD:/work" -w /work golang:1.26-bookworm go build -trimpath -buildmode=c-shared -o opencode-go-cliproxyapi-v0.2.7.so .
+      - uses: actions/upload-artifact@v6
         with:
           name: opencode-go-linux-amd64
           path: opencode-go-cliproxyapi-v0.2.7.so
+  personal-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: TanJeeSchuan/CLIProxyAPI
+          ref: 76c8f5af7afe8d1bc44e25a8201c1b79b64406c2
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git fetch --no-tags https://github.com/router-for-me/CLIProxyAPI.git '+refs/tags/v*:refs/tags/v*'
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: bash .github/scripts/personal-test.sh
