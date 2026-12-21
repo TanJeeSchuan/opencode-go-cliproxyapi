@@ -1,0 +1,20 @@
+name: Caduceus plugin check
+on:
+  push:
+    branches: [personal-check/caduceus]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test ./... && go vet ./...
+      - run: go build -trimpath -buildmode=c-shared -o opencode-go-cliproxyapi-v0.2.7.so .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opencode-go-linux-amd64
+          path: opencode-go-cliproxyapi-v0.2.7.so
