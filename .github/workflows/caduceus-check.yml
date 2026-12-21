@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: TanJeeSchuan/CLIProxyAPI
-          ref: 36ff94ea96dca097fce233bb54c32faf1f6e3e80
+          ref: 4eb3dd9ec784c67d97de9502f0ebf76dfff1f39b
           fetch-depth: 0
           persist-credentials: false
       - run: git fetch --no-tags https://github.com/router-for-me/CLIProxyAPI.git '+refs/tags/v*:refs/tags/v*'
