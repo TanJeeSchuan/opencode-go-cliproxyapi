@@ -27,7 +27,7 @@ const ProviderID = "opencode-go"
 // pluginName / pluginVersion are reported in registration metadata.
 const (
 	pluginName    = "opencode-go-cliproxyapi"
-	pluginVersion = "0.2.6"
+	pluginVersion = "0.2.7"
 )
 
 // githubRepoURL satisfies the host's validPlugin gate (host.go
@@ -411,6 +411,11 @@ func (m *Manager) materializeAuthRecords(ctx context.Context, cfg config.Config)
 	return nil
 }
 
+type catalogModel struct {
+	pluginapi.ModelInfo
+	PreferredEndpoint string `json:"preferred_endpoint,omitempty"`
+}
+
 // handleModels implements model.static / model.for_auth (FR-003): the last
 // good catalog snapshot mapped to wire ModelInfos; empty catalog yields an
 // empty slice, not an error.
@@ -418,10 +423,14 @@ func (m *Manager) handleModels() ([]byte, error) {
 	m.mu.RLock()
 	mgr := m.mgr
 	m.mu.RUnlock()
-	models := make([]pluginapi.ModelInfo, 0)
+	models := make([]catalogModel, 0)
 	if mgr != nil {
 		for _, rec := range mgr.Models() {
-			models = append(models, pluginapi.ModelInfo{
+			endpoint := rec.Protocol.EndpointPath()
+			if rec.Protocol == catalog.RouteDecisions {
+				endpoint = "/v1/decisions"
+			}
+			models = append(models, catalogModel{PreferredEndpoint: endpoint, ModelInfo: pluginapi.ModelInfo{
 				ID:                        rec.PublicID,
 				Object:                    "model",
 				OwnedBy:                   ProviderID,
@@ -432,10 +441,10 @@ func (m *Manager) handleModels() ([]byte, error) {
 				SupportedOutputModalities: rec.OutputModes,
 				Thinking:                  rec.Thinking,
 				SupportsDecisions:         rec.Protocol == catalog.RouteDecisions,
-			})
+			}})
 		}
 	}
-	return okEnvelope(pluginapi.ModelResponse{Provider: ProviderID, Models: models}), nil
+	return okEnvelope(map[string]any{"Provider": ProviderID, "Models": models}), nil
 }
 
 // shutdownDrainTimeout bounds how long handleShutdown waits for orphaned
