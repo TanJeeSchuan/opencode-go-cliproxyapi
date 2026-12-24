@@ -2,6 +2,8 @@
 
 ### Bug Fixes
 
+- Publish the effort levels OpenCode Go lists in `capabilities.reasoning.effort`. DeepSeek V4.1 Flash now advertises `low`, `high` and `max` to gateway clients.
+
 - Read context/output limits and modalities from the nested `limit` and `modalities` objects in the dynamic OpenCode Go `/models` catalog, so registered models carry them again. Flat fields remain a fallback; malformed or non-positive values are ignored with a diagnostic instead of failing discovery. Routing is unchanged.
 
 - Preserve DeepSeek `reasoning_content` across Responses tool turns on Chat Completions routes: streamed and non-streamed responses return it as a reasoning output item, which is restored to the matching assistant turn on replay. Assistant turns with no recoverable reasoning send an empty `reasoning_content` to DeepSeek models. Foreign reasoning summaries and encrypted reasoning are not replayed as full reasoning.
