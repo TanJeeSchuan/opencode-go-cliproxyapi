@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -561,6 +562,45 @@ func TestLiveToolCalling(t *testing.T) {
 }
 
 // ---- 4. Thinking / Reasoning Output Handling ----
+
+func TestLiveDeepSeekReasoningLevels(t *testing.T) {
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, cpaHost+"/v1/models", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+cpaKey)
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/models: %s", resp.Status)
+	}
+	var list struct {
+		Data []struct {
+			ID        string
+			Reasoning struct {
+				Levels      []string
+				ZeroAllowed bool `json:"zero_allowed"`
+			}
+		}
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	want := modelID("deepseek-v4.1-flash")
+	for _, m := range list.Data {
+		if m.ID == want {
+			if !slices.Equal(m.Reasoning.Levels, []string{"low", "high", "max"}) || m.Reasoning.ZeroAllowed {
+				t.Fatalf("%s: unexpected reasoning metadata %+v", want, m.Reasoning)
+			}
+			return
+		}
+	}
+	t.Fatalf("%s not listed", want)
+}
 
 func TestLiveThinkingReasoning(t *testing.T) {
 	client := &http.Client{Timeout: 60 * time.Second}

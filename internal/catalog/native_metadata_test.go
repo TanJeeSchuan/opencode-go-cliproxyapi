@@ -105,3 +105,26 @@ func TestNativeMetadataSurvivesSeedAndStaleRefresh(t *testing.T) {
 		t.Fatalf("stale snapshot lost native metadata: %+v", got)
 	}
 }
+
+func TestNativeReasoningEffort(t *testing.T) {
+	models := nativeManager(t, `{"data":[
+		{"id":"deepseek-v4.1-flash","api":{"chat-completions":{}},"capabilities":{"reasoning":{"supported":true,"effort":["low","high","max"]}}},
+		{"id":"toggle","api":{"chat-completions":{}},"capabilities":{"reasoning":{"supported":true,"toggle":true,"effort":["low","max"]}}},
+		{"id":"disabled","api":{"chat-completions":{}},"capabilities":{"reasoning":{"supported":false,"effort":["high"]}}},
+		{"id":"unknown","api":{"chat-completions":{}},"capabilities":{"reasoning":{"supported":true}}},
+		{"id":"bad","api":{"chat-completions":{}},"capabilities":{"reasoning":{"supported":true,"effort":["high",42]}}},
+		{"id":"explicit","thinking":{"levels":["medium"]},"api":{"chat-completions":{}},"capabilities":{"reasoning":{"supported":true,"effort":["low","high"]}}}
+	]}`).Models()
+	for id, want := range map[string]*pluginapi.ThinkingSupport{
+		"deepseek-v4.1-flash": {Levels: []string{"low", "high", "max"}},
+		"toggle":              {Levels: []string{"low", "max"}, ZeroAllowed: true},
+		"disabled":            nil,
+		"unknown":             nil,
+		"bad":                 nil,
+		"explicit":            {Levels: []string{"medium"}},
+	} {
+		if got := findModel(t, models, id).Thinking; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: thinking = %+v, want %+v", id, got, want)
+		}
+	}
+}

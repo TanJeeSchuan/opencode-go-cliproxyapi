@@ -100,10 +100,8 @@ type HostClient interface {
 	Do(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error)
 }
 
-// rawModel tolerantly decodes one catalog entry; unknown fields —
-// including reasoning/tool_calling flags the plugin does not act on — are
-// ignored via json tags. Modality metadata accepts both flat spellings and the current
-// native nested limit/modalities objects (see nativeMetadata).
+// rawModel decodes one catalog entry. Keep native metadata as raw JSON
+// so a malformed capability cannot invalidate the entire catalog.
 type rawModel struct {
 	ID               string       `json:"id"`
 	DisplayName      string       `json:"name"`
@@ -116,8 +114,9 @@ type rawModel struct {
 	Thinking         *rawThinking `json:"thinking"`
 	// Current OpenCode Go metadata nests limits and modalities. Kept raw so
 	// one malformed object is diagnosed instead of failing the catalog.
-	Limit      json.RawMessage `json:"limit"`
-	Modalities json.RawMessage `json:"modalities"`
+	Limit        json.RawMessage `json:"limit"`
+	Modalities   json.RawMessage `json:"modalities"`
+	Capabilities json.RawMessage `json:"capabilities"`
 	// API keys are the upstream protocols the model is served through;
 	// RecommendedAPI names the preferred one.
 	API            map[string]json.RawMessage `json:"api"`
@@ -311,7 +310,7 @@ func (m *Manager) swap(entries []rawModel, extraWarns ...string) {
 			OutputLimit:  meta.outputLimit,
 			InputModes:   meta.inputModes,
 			OutputModes:  meta.outputModes,
-			Thinking:     normalizeThinking(e.Thinking),
+			Thinking:     e.thinkingSupport(),
 		}
 		// With a prefix enabled, one record's PublicID can equal another
 		// record's UpstreamID (upstream "foo" and "opencode-go/foo" both
@@ -489,6 +488,29 @@ func positiveInt(v any) (int64, bool) {
 		return 0, false
 	}
 	return int64(f), true
+}
+
+// A boolean support flag alone says nothing about selectable levels.
+// Keep the explicit plugin contract when both forms are present.
+func (e rawModel) thinkingSupport() *pluginapi.ThinkingSupport {
+	if e.Thinking != nil {
+		return normalizeThinking(e.Thinking)
+	}
+	var capabilities struct {
+		Reasoning struct {
+			Supported bool
+			Effort    []string
+			Toggle    bool
+		}
+	}
+	if len(e.Capabilities) == 0 || json.Unmarshal(e.Capabilities, &capabilities) != nil {
+		return nil
+	}
+	r := capabilities.Reasoning
+	if !r.Supported || len(r.Effort) == 0 {
+		return nil
+	}
+	return &pluginapi.ThinkingSupport{Levels: r.Effort, ZeroAllowed: r.Toggle}
 }
 
 // normalizeThinking converts the decoded raw thinking object into its
